@@ -1,8 +1,8 @@
 use crate::{
     library::{self, List, Mode, Track},
-    receiver, stations, text_names,
+    mixer, receiver, stations, text_names,
 };
-use rodio::{Decoder, OutputStreamBuilder, Sink, Source};
+use rodio::{Decoder, Source, source::UniformSourceIterator};
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},
@@ -57,26 +57,31 @@ fn show(track: &Track, mode: Mode) {
     tracing::info!("{} / {}", label, track.title);
 }
 
+type Audio = UniformSourceIterator<Decoder<std::io::BufReader<File>>>;
+fn stereo(d: Decoder<std::io::BufReader<File>>) -> Audio {
+    UniformSourceIterator::new(d, 2, 48000)
+}
+#[derive(Default)]
 struct Deck {
-    music: Sink,
-    voice: Sink,
+    music: Option<Audio>,
+    voice: Option<Audio>,
     duration: Duration,
     announced: bool,
-    new_track: bool,
+    frames: u64,
     voice_index: usize,
     current: Option<PathBuf>,
     gain: f32,
 }
 impl Deck {
     fn clear(&mut self) {
-        self.music.stop();
-        self.voice.stop();
+        self.music = None;
+        self.voice = None;
         self.current = None;
         self.announced = false;
         self.duration = Duration::ZERO;
     }
 
-    fn start(&mut self, list: &List, index: &mut usize, mode: Mode, volume: f32) {
+    fn start(&mut self, list: &List, index: &mut usize, mode: Mode) {
         self.clear();
         for _ in 0..list.tracks.len() {
             let track = &list.tracks[*index];
@@ -86,10 +91,9 @@ impl Deck {
                     .total_duration()
                     .filter(|d| !d.is_zero())
                     .unwrap_or(track.duration);
-                self.music.set_volume(volume);
-                self.music.append(src);
-                self.new_track = true;
-                self.music.play();
+                self.music = Some(stereo(src));
+                self.frames = 0;
+                self.gain = 1.;
                 show(track, mode);
                 return;
             }
@@ -98,21 +102,16 @@ impl Deck {
         }
         text_names::publish("Нет доступных песен", "End · Обновить");
     }
-    fn tick(&mut self, list: &List, mode: Mode, volume: f32) {
-        // A finished Rodio source retains its last position until the new source is polled.
-        if self.new_track {
-            self.new_track = false;
-            return;
-        }
-        let pos = self.music.get_pos();
+    fn render(&mut self, list: &List, mode: Mode) -> Option<mixer::Block> {
+        let music = self.music.as_mut()?;
+        let pos = Duration::from_secs_f64(self.frames as f64 / 48000.);
         if !self.announced
             && !list.voices.is_empty()
             && let Some(cue) = list.voices.get(self.voice_index % list.voices.len())
             && mode.announce(pos, self.duration, cue.duration)
         {
             if let Some(src) = decode(&cue.path) {
-                self.voice.set_volume(volume * 1.1);
-                self.voice.append(src);
+                self.voice = Some(stereo(src));
                 tracing::info!(
                     "Game DJ {:?} at {:.1}/{:.1} s",
                     cue.path.file_name(),
@@ -123,10 +122,29 @@ impl Deck {
             self.voice_index += 1;
             self.announced = true;
         }
-        let target = if self.voice.empty() { 1.0 } else { 0.25 };
-        self.gain += (target - self.gain) * 0.22;
-        self.music.set_volume(volume * self.gain);
-        self.voice.set_volume(volume * 1.1);
+        let mut block = [[0.; 2]; mixer::FRAMES];
+        for frame in &mut block {
+            let Some(left) = music.next() else {
+                self.music = None;
+                break;
+            };
+            let right = music.next().unwrap_or(left);
+            let mut voice = [0.; 2];
+            if let Some(dj) = &mut self.voice {
+                if let Some(l) = dj.next() {
+                    voice = [l, dj.next().unwrap_or(l)];
+                } else {
+                    self.voice = None;
+                }
+            }
+            let target = if self.voice.is_some() { 0.23 } else { 1.0 };
+            self.gain += (target - self.gain) * if target < self.gain { 0.001 } else { 0.00012 };
+            for (i, sample) in [left, right].iter().enumerate() {
+                frame[i] = (sample * self.gain * 0.75 + voice[i] * 0.85).clamp(-1., 1.);
+            }
+            self.frames += 1;
+        }
+        Some(block)
     }
 }
 
@@ -145,24 +163,13 @@ pub fn run(base: usize, root: PathBuf) {
     let mut lists = Vec::new();
     let mut pending = Some(rescan());
     let mut indices = vec![0; stations().len()];
-    let Ok(stream) = OutputStreamBuilder::open_default_stream() else {
-        tracing::error!("No audio output");
-        return;
-    };
-    let mut deck = Deck {
-        music: Sink::connect_new(stream.mixer()),
-        voice: Sink::connect_new(stream.mixer()),
-        duration: Duration::ZERO,
-        announced: false,
-        new_track: false,
-        voice_index: 0,
-        current: None,
-        gain: 1.0,
-    };
+    let mut deck = Deck::default();
+    let mut report = std::time::Instant::now();
     let mut selected = 0;
     let mut last_tuned = 0;
+    let mut last_vehicle = 0;
     loop {
-        thread::sleep(Duration::from_millis(40));
+        thread::sleep(Duration::from_millis(12));
         let [prev, next, cycle, scan] = keys.pressed();
         if scan && pending.is_none() {
             pending = Some(rescan());
@@ -181,11 +188,14 @@ pub fn run(base: usize, root: PathBuf) {
             if let Err(e) = fs::write(&mode_path, mode.label()) {
                 tracing::warn!("Saving mode: {e}");
             }
-            deck.voice.stop();
+            deck.voice = None;
             tracing::info!("Mode {}", mode.label());
         }
         let tuned = receiver::tuned(base);
-        let id = receiver::playing(base);
+        if tuned != 0 {
+            last_vehicle = tuned;
+        }
+        let id = receiver::playing(base, tuned, last_vehicle);
         if tuned != last_tuned {
             tracing::info!("Tuned {tuned}");
             last_tuned = tuned;
@@ -193,11 +203,10 @@ pub fn run(base: usize, root: PathBuf) {
         let changed = selected != id;
         if changed {
             selected = id;
+            mixer::select(0);
             tracing::info!("Playing station {id}");
         }
         if id == 0 || lists.is_empty() {
-            deck.music.pause();
-            deck.voice.pause();
             if reloaded {
                 deck.clear();
             }
@@ -206,7 +215,7 @@ pub fn run(base: usize, root: PathBuf) {
         let list = &lists[id - 1];
         let index = &mut indices[id - 1];
         let len = list.tracks.len();
-        let volume = receiver::volume(base);
+
         if *index >= len {
             *index = 0
         }
@@ -218,24 +227,31 @@ pub fn run(base: usize, root: PathBuf) {
         }
         let resume = deck.current.is_some()
             && deck.current.as_ref() == list.tracks.get(*index).map(|t| &t.path);
-        let skip = if prev || next {
+        let skip = if tuned == id && (prev || next) {
             mode.skip(*index, len, prev)
         } else {
             None
         };
+
         if let Some(dest) = skip {
             *index = dest;
-            deck.start(list, index, mode, volume);
+            deck.start(list, index, mode);
         } else if (changed || reloaded) && !resume {
-            deck.start(list, index, mode, volume);
-        } else if deck.current.is_some() && deck.music.empty() {
+            deck.start(list, index, mode);
+        } else if deck.current.is_some() && deck.music.is_none() {
             *index = (*index + 1) % len;
-            deck.start(list, index, mode, volume);
+            deck.start(list, index, mode);
         } else if (cycle || reloaded || changed) && resume {
             show(&list.tracks[*index], mode);
         }
-        deck.music.play();
-        deck.voice.play();
-        deck.tick(list, mode, volume);
+        if changed || skip.is_some() || (reloaded && !resume) {
+            mixer::select(id);
+        }
+        mixer::fill(|| deck.render(list, mode));
+        if report.elapsed().as_secs() >= 5 {
+            let (blocks, missed) = mixer::stats();
+            tracing::info!("Vehicle mixer: station {id}, {blocks} blocks, {missed} empty");
+            report = std::time::Instant::now();
+        }
     }
 }

@@ -16,23 +16,8 @@ const ENTRY_INIT_STATIONS: &[u8] = &[
 const RVA_GET_UI_DATA: usize = 0x04C0_7E20;
 const ENTRY_GET_UI_DATA: &[u8] = &[0x48, 0x8B, 0x05, 0xD1, 0x4F, 0xF5, 0x05];
 
-const RVA_STATION_UPDATE: usize = 0x050E_55F0;
-const ENTRY_STATION_UPDATE: &[u8] = &[
-    0x56, 0x57, 0x48, 0x81, 0xEC, 0x98, 0x00, 0x00, 0x00, 0x48, 0x89, 0xCE,
-];
-
 const RVA_GAME_NEW: usize = 0x04F9_7130;
 const ENTRY_GAME_NEW: &[u8] = &[0xBA, 0x10, 0x00, 0x00, 0x00, 0xE9, 0x36, 0x50];
-
-const RVA_STATION_CTOR: usize = 0x0198_4410;
-const ENTRY_STATION_CTOR: &[u8] = &[
-    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x38, 0xC5, 0xF8, 0x29,
-];
-
-const RVA_STATION_INIT: usize = 0x0242_ECB0;
-const ENTRY_STATION_INIT: &[u8] = &[
-    0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81,
-];
 
 const MGR_UI_TABLE_PTR: usize = 0x08;
 const MGR_UI_TABLE_COUNT: usize = 0x10;
@@ -42,14 +27,13 @@ const MGR_NUM_STATIONS: usize = 0x840;
 const MGR_NUM_WHEEL_STATIONS: usize = 0x964;
 const MGR_DIRTY_SORT: usize = 0x978;
 
-const STATION_OBJ_SIZE: usize = 0x660;
+const STATION_OBJ_SIZE: usize = 0x670;
 const STATION_META_OFF: usize = 0x360;
 const UI_ENTRY_STRIDE: usize = 0x18;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_INIT_STATIONS: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GET_UI_DATA: AtomicUsize = AtomicUsize::new(0);
-static ORIG_STATION_UPDATE: AtomicUsize = AtomicUsize::new(0);
 static HAVE_CREATORS: AtomicBool = AtomicBool::new(false);
 static REGISTERED_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -192,6 +176,7 @@ unsafe extern "win64" fn hook_init_stations(mgr: usize) {
     }
 
     let mut template_meta: usize = 0;
+    let mut template = 0usize;
     let mut max_wheel_pos: u32 = 0;
     let mut visible_stock_hashes: Vec<u32> = Vec::new();
     for i in 0..stock_num {
@@ -207,7 +192,8 @@ unsafe extern "win64" fn hook_init_stations(mgr: usize) {
             continue;
         };
         if is_visible_wheel_flags(flags) {
-            if template_meta == 0 {
+            if read::<u32>(meta_ptr + 8) == Some(0xa7e557a1) {
+                template = st_ptr;
                 template_meta = meta_ptr;
             }
             if let Some(pos) = read::<u32>(meta_ptr + 0x0C)
@@ -222,7 +208,11 @@ unsafe extern "win64" fn hook_init_stations(mgr: usize) {
         }
     }
 
-    if template_meta == 0 {
+    if template_meta == 0
+        || ![(0, 0), (0x18, 0x20), (0x190, 0x198), (0x268, 0x270)]
+            .iter()
+            .all(|&(a, b)| read::<usize>(template + a) == Some(template + b))
+    {
         tracing::warn!("Airwave: InitStations found no visible stock station template");
         return;
     }
@@ -255,12 +245,7 @@ unsafe extern "win64" fn hook_init_stations(mgr: usize) {
         .min((MGR_STATIONS_CAP - 4).saturating_sub(stock_num));
 
     type GameNew = unsafe extern "win64" fn(usize) -> usize;
-    type StationCtor = unsafe extern "win64" fn(usize, usize) -> usize;
-    type StationInit = unsafe extern "win64" fn(usize);
     let game_new: GameNew = unsafe { std::mem::transmute(base + RVA_GAME_NEW) };
-    let station_ctor: StationCtor = unsafe { std::mem::transmute(base + RVA_STATION_CTOR) };
-    let station_init: StationInit = unsafe { std::mem::transmute(base + RVA_STATION_INIT) };
-
     let mut cur_num = stock_num;
     let mut cur_wheel = stock_wheel;
     let mut added: usize = 0;
@@ -284,19 +269,48 @@ unsafe extern "win64" fn hook_init_stations(mgr: usize) {
 
         meta_buf.0[0x08..0x0C].copy_from_slice(&station_hash.to_le_bytes());
         meta_buf.0[0x0C..0x10].copy_from_slice(&wheel_pos.to_le_bytes());
-        meta_buf.0[0x3C..0x40].copy_from_slice(&0u32.to_le_bytes());
+        // Keep the initialized VCRR schedule, without sharing its mixer effect or track references.
+        meta_buf.0[0x14..0x18].fill(0xff);
+        meta_buf.0[0x18..0x40].fill(0);
+        meta_buf.0[0x2c..0x30].fill(0xff);
 
         let meta_leaked: &'static mut AlignedMeta = Box::leak(meta_buf);
         let meta_ptr = meta_leaked.0.as_ptr() as usize;
 
         let st_ptr = unsafe { game_new(STATION_OBJ_SIZE) };
         if st_ptr == 0 {
-            tracing::warn!("Airwave: game_new(0x660) failed at station {i}");
+            tracing::warn!("Airwave: game_new(0x670) failed at station {i}");
             break;
         }
         unsafe {
-            station_ctor(st_ptr, meta_ptr);
-            station_init(st_ptr);
+            // Idle station layout and resets adapted from c4k3ss setup.rs (NOTICE-MIT.txt).
+            // Preserve the template's initialized playlist. Each copy needs private
+            // stream storage, listeners, sound ID and physical slot.
+            std::ptr::copy_nonoverlapping(
+                template as *const u8,
+                st_ptr as *mut u8,
+                STATION_OBJ_SIZE,
+            );
+            for (off, delta) in [(0, 0), (0x18, 0x20), (0x190, 0x198), (0x268, 0x270)] {
+                ((st_ptr + off) as *mut usize).write(st_ptr + delta);
+            }
+            ((st_ptr + STATION_META_OFF) as *mut usize).write(meta_ptr);
+            let bytes = std::slice::from_raw_parts_mut(st_ptr as *mut u8, STATION_OBJ_SIZE);
+            bytes[8..10].fill(0xff);
+            for range in [
+                0x14..0x18,
+                0x20..0x120,
+                0x330..0x360,
+                0x368..0x3a0,
+                0x3e7..0x60a,
+            ] {
+                bytes[range].fill(0);
+            }
+            bytes[0x330..0x334].fill(0xff);
+            bytes[0x340] = 0x7f;
+            bytes[0x348] = 0x7f;
+            bytes[0x3a0..0x3a8].copy_from_slice(&(-1f64).to_le_bytes());
+            bytes[0x61c..0x620].fill(0xff);
         }
 
         crate::text_names::set_name(i, &station.name);
@@ -342,15 +356,6 @@ unsafe extern "win64" fn hook_init_stations(mgr: usize) {
     }
 }
 
-unsafe extern "win64" fn hook_station_update(station_ptr: usize) {
-    if lookup_by_ptr(station_ptr).is_some() {
-        return;
-    }
-    type Orig = unsafe extern "win64" fn(usize);
-    let orig: Orig = unsafe { std::mem::transmute(ORIG_STATION_UPDATE.load(Ordering::Acquire)) };
-    unsafe { orig(station_ptr) };
-}
-
 unsafe extern "win64" fn hook_get_ui_data(station_hash: u32, out_ptr: *mut u8) {
     if !out_ptr.is_null()
         && let Some(idx) = lookup_by_hash(station_hash)
@@ -378,9 +383,7 @@ pub fn install(base: usize) -> bool {
         unsafe { std::slice::from_raw_parts((base + rva) as *const u8, expected.len()) == expected }
     };
 
-    let creators_ok = check(RVA_GAME_NEW, ENTRY_GAME_NEW)
-        && check(RVA_STATION_CTOR, ENTRY_STATION_CTOR)
-        && check(RVA_STATION_INIT, ENTRY_STATION_INIT);
+    let creators_ok = check(RVA_GAME_NEW, ENTRY_GAME_NEW);
     HAVE_CREATORS.store(creators_ok, Ordering::Release);
     if !creators_ok {
         tracing::warn!(
@@ -409,14 +412,6 @@ pub fn install(base: usize) -> bool {
         }
     };
 
-    let ok_upd = place(
-        "audRadioStation::Update",
-        RVA_STATION_UPDATE,
-        ENTRY_STATION_UPDATE,
-        &[],
-        hook_station_update as *const () as usize,
-        &ORIG_STATION_UPDATE,
-    );
     let ok_ui = place(
         "GetRadioStationUiData",
         RVA_GET_UI_DATA,
@@ -425,7 +420,7 @@ pub fn install(base: usize) -> bool {
         hook_get_ui_data as *const () as usize,
         &ORIG_GET_UI_DATA,
     );
-    if !ok_upd || !ok_ui {
+    if !ok_ui {
         HAVE_CREATORS.store(false, Ordering::Release);
         return false;
     }
@@ -439,8 +434,6 @@ pub fn install(base: usize) -> bool {
         &ORIG_INIT_STATIONS,
     );
 
-    tracing::info!(
-        "Airwave: native audRadioStation hooks placed (init={ok_init}, update={ok_upd}, ui={ok_ui})"
-    );
+    tracing::info!("Airwave: native audRadioStation hooks placed (init={ok_init}, ui={ok_ui})");
     ok_init
 }

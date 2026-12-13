@@ -1,5 +1,7 @@
+mod config;
 mod icons;
 pub mod library;
+mod mixer;
 mod native_stations;
 mod player;
 mod receiver;
@@ -56,6 +58,7 @@ fn attach(root: PathBuf) {
                 || !text_names::install(base)
                 || !text_names::install_tracks(base)
                 || !native_stations::install(base)
+                || !mixer::install(base)
             {
                 tracing::error!("Incompatible build or radio mod, leaving hooks disabled");
                 return;

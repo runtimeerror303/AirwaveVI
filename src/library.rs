@@ -92,9 +92,11 @@ fn files(dir: &Path, folders: bool) -> Vec<PathBuf> {
     paths
 }
 
-fn icon(dir: &Path, index: usize) -> Vec<u8> {
-    for file in ["icon.png", "icon.jpg", "icon.jpeg"] {
-        let path = dir.join(file);
+fn icon(dir: &Path, index: usize, custom: Option<PathBuf>) -> Vec<u8> {
+    for path in custom
+        .into_iter()
+        .chain(["icon.png", "icon.jpg", "icon.jpeg"].map(|file| dir.join(file)))
+    {
         if !path.is_file() {
             continue;
         }
@@ -140,13 +142,27 @@ fn label(s: &str) -> String {
 }
 
 pub fn discover(dir: &Path) -> Vec<Station> {
-    files(dir, true)
-        .into_iter()
+    let mut entries = crate::config::load(dir.parent().unwrap_or(dir));
+    for path in files(dir, true) {
+        let key = path.file_name().unwrap().to_string_lossy().to_string();
+        entries
+            .entry(key.to_lowercase())
+            .or_insert_with(|| crate::config::Settings {
+                key,
+                ..Default::default()
+            });
+    }
+    entries
+        .into_values()
         .take(32)
         .enumerate()
-        .map(|(i, path)| {
-            let name = label(&path.file_name().unwrap().to_string_lossy());
-            let icon = icon(&path, i);
+        .map(|(i, entry)| {
+            let path = dir.join(&entry.key);
+            let mut name = label(&entry.name);
+            if name.is_empty() {
+                name = label(&entry.key);
+            }
+            let icon = icon(&path, i, entry.icon);
             Station { name, path, icon }
         })
         .collect()
@@ -195,24 +211,37 @@ fn describe(path: PathBuf) -> Track {
 
 pub fn scan(station: &Station) -> List {
     let mut paths = Vec::new();
-    audio_files(&station.path, &mut paths, 0);
-    if let Ok(source) = fs::read_to_string(station.path.join("source.txt")) {
-        let external = Path::new(
-            source
-                .trim()
-                .trim_start_matches('\u{feff}')
-                .trim_matches('"'),
-        );
-        if external.is_absolute() && external.is_dir() {
-            audio_files(external, &mut paths, 0);
-            let mut seen = std::collections::HashSet::new();
-            paths.retain(|p| seen.insert(p.clone()));
-        } else {
-            tracing::warn!("{}: invalid source.txt", station.name);
+    let root = station.path.parent().and_then(Path::parent);
+    let source = root.and_then(|dir| {
+        crate::config::load(dir)
+            .remove(&station.path.file_name()?.to_string_lossy().to_lowercase())?
+            .source
+    });
+    if let Some(dir) = source {
+        if !dir.is_dir() {
+            tracing::warn!("{}: invalid source {:?}", station.name, dir);
+        }
+        audio_files(&dir, &mut paths, 0);
+    } else {
+        audio_files(&station.path, &mut paths, 0);
+        if let Ok(source) = fs::read_to_string(station.path.join("source.txt")) {
+            let external = Path::new(
+                source
+                    .trim()
+                    .trim_start_matches('\u{feff}')
+                    .trim_matches('"'),
+            );
+            if external.is_absolute() && external.is_dir() {
+                audio_files(external, &mut paths, 0);
+                let mut seen = std::collections::HashSet::new();
+                paths.retain(|p| seen.insert(p.clone()));
+            } else {
+                tracing::warn!("{}: invalid source.txt", station.name);
+            }
         }
     }
     let mut voice_paths = Vec::new();
-    if let Some(root) = station.path.parent().and_then(Path::parent) {
+    if let Some(root) = root {
         audio_files(&root.join("GameDJ"), &mut voice_paths, 0);
     }
     let mut voices: Vec<_> = voice_paths
@@ -295,6 +324,20 @@ mod tests {
         assert_eq!(scan(&stations[0]).tracks.len(), 2);
         assert_eq!(list.tracks[0].title, "Песня");
         assert!(list.tracks[0].duration.as_secs() > 1);
+        let img = RgbaImage::from_pixel(8, 8, Rgba([80, 100, 150, 255]));
+        img.save(dir.join("мой логотип.png")).unwrap();
+        let config = dir.join("config.ini");
+        fs::write(&config,"\u{feff};test\r\n[Волна]\r\nName = Моя волна\nicon = \"мой логотип.png\"\nsource = External\n[Другой канал]\nsource=Нет\n[../Invalid]\nname=bad").unwrap();
+        let stations = discover(&dir.join("Stations"));
+        assert_eq!(stations.len(), 2);
+        assert_eq!(stations[0].name, "Моя волна");
+        assert_eq!(&stations[0].icon[..4], &[80, 100, 150, 255]);
+        let redirected = scan(&stations[0]);
+        assert_eq!(redirected.tracks.len(), 1);
+        assert_eq!(redirected.tracks[0].path, external.join("track.wav"));
+        assert!(scan(&stations[1]).tracks.is_empty());
+        fs::write(config, format!("[волна]\nSOURCE=\"{}\"", path.display())).unwrap();
+        assert_eq!(scan(&stations[0]).tracks[0].artist, "Автор");
         fs::remove_dir_all(dir).unwrap();
     }
 }
